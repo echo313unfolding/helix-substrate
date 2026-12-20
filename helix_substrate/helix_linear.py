@@ -24,6 +24,7 @@ Work Order: WO-HELIX-LINEAR-01
 from __future__ import annotations
 
 import json
+import logging
 import os
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -34,6 +35,16 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 import torch
 import torch.nn as nn
+
+logger = logging.getLogger(__name__)
+
+
+class StrictFusedDispatchError(RuntimeError):
+    """Raised when strict fused mode is on and forward() cannot run the fused kernel.
+
+    Strict fused mode (HelixLinear.set_strict_fused) forbids every dispatch that
+    would materialize a dense W buffer or leave the fused Triton path.
+    """
 
 
 @dataclass(frozen=True)
@@ -157,6 +168,12 @@ class HelixLinear(nn.Module):
         # Buffered forward: materialize W into reusable buffer, then cuBLAS.
         # "buffered" (default on CUDA) | "fused" (Triton, VRAM-constrained) | "naive" (CPU)
         self._forward_mode: str = "buffered"
+        # Strict fused mode (opt-in, default off): forward() must dispatch to the
+        # fused Triton kernel or raise StrictFusedDispatchError. No silent fallback
+        # to buffered (dense W materialization), wave or naive. See set_strict_fused().
+        self._strict_fused: bool = False
+        self._strict_prev_forward_mode: Optional[str] = None
+        self._last_strict_failure: Optional[str] = None
         self._weight_buffer: Optional[torch.Tensor] = None
         # Wave tile scheduling: parallel CPU path with FibPi3D core pinning.
         # Enable with HELIX_WAVE_TILES=1. Dispatches tiles to cores via
@@ -327,6 +344,9 @@ class HelixLinear(nn.Module):
         3. "naive": CPU tiled path (256-row tiles). Slowest.
 
         Set self._forward_mode = "fused" to force Triton kernel path.
+
+        Strict fused mode (set_strict_fused(True), default off): dispatch to the
+        fused kernel or raise StrictFusedDispatchError. Never buffered/wave/naive.
         """
         # Kurtosis gate: Class 2 modules decide SVD enable/skip per forward call.
         if self._kurtosis_gate is not None and self.has_svd:
@@ -338,6 +358,9 @@ class HelixLinear(nn.Module):
 
         input_dtype = x.dtype
         mode = getattr(self, "_forward_mode", "buffered")
+
+        if getattr(self, "_strict_fused", False):
+            self._check_strict_fused(x, mode)
 
         if x.is_cuda and mode == "buffered":
             self._last_dispatch_path = "buffered"
@@ -359,6 +382,30 @@ class HelixLinear(nn.Module):
         if out.dtype != input_dtype:
             out = out.to(input_dtype)
         return out
+
+    def _check_strict_fused(self, x: torch.Tensor, mode: str) -> None:
+        """Raise StrictFusedDispatchError unless this forward() will run fused.
+
+        Called before dispatch, so nothing is allocated on the refused path.
+        """
+        if mode != "fused":
+            reason = f"forward_mode is '{mode}', not 'fused'"
+        elif not x.is_cuda:
+            reason = f"input is on {x.device}, fused kernel requires CUDA"
+        elif not self._fused_available:
+            reason = "fused Triton kernel unavailable for this module"
+        else:
+            self._last_strict_failure = None
+            return
+        self._last_dispatch_path = "refused"
+        self._last_strict_failure = reason
+        msg = (
+            f"Strict fused mode: HelixLinear '{self.tensor_name}' "
+            f"({self.out_features}x{self.in_features}, vector_dim={self.vector_dim}) "
+            f"refused dispatch: {reason}. No fallback to buffered/wave/naive."
+        )
+        logger.error(msg)
+        raise StrictFusedDispatchError(msg)
 
     def _check_fused_available(self) -> bool:
         """One-time check if fused Triton kernel is available."""
@@ -430,6 +477,35 @@ class HelixLinear(nn.Module):
         """
         self._cuda_graph_mode = enabled
 
+    def set_strict_fused(self, enabled: bool) -> None:
+        """Toggle strict fused execution (opt-in, default off).
+
+        When enabled:
+        - _forward_mode is set to "fused" (previous mode is remembered)
+        - forward() dispatches to the fused Triton kernel or raises
+          StrictFusedDispatchError; it never falls back to buffered (dense W
+          buffer), wave or naive
+        - a refusal is logged, sets _last_dispatch_path = "refused" and is
+          reported by dispatch_metadata()["strict_failure"]
+
+        When disabled:
+        - _forward_mode is restored and dispatch behaves exactly as before
+
+        The check runs at forward() time, so availability is not required when
+        enabling. The 2D fused path with 12-bit packing still unpacks indices
+        transiently; it does not materialize W.
+        """
+        enabled = bool(enabled)
+        if enabled and not self._strict_fused:
+            self._strict_prev_forward_mode = self._forward_mode
+            self._forward_mode = "fused"
+        elif not enabled and self._strict_fused:
+            if self._strict_prev_forward_mode is not None:
+                self._forward_mode = self._strict_prev_forward_mode
+            self._strict_prev_forward_mode = None
+            self._last_strict_failure = None
+        self._strict_fused = enabled
+
     def pre_step_kurtosis(self, x: torch.Tensor) -> Optional[bool]:
         """Evaluate kurtosis gate OUTSIDE a CUDA graph capture region.
 
@@ -463,6 +539,9 @@ class HelixLinear(nn.Module):
             "kurtosis_gate": self._kurtosis_gate.summary() if self._kurtosis_gate else None,
             "cuda_graph_mode": self._cuda_graph_mode,
             "wave_tiles": self._wave_enabled,
+            "forward_mode": self._forward_mode,
+            "strict_fused": self._strict_fused,
+            "strict_failure": self._last_strict_failure,
         }
 
     def _forward_fused(self, x: torch.Tensor) -> torch.Tensor:
@@ -1053,6 +1132,9 @@ class HelixLinear(nn.Module):
         instance._kurtosis_gate = None
         instance._sidecar_phase = None
         instance._forward_mode = "buffered"
+        instance._strict_fused = False
+        instance._strict_prev_forward_mode = None
+        instance._last_strict_failure = None
         instance._weight_buffer = None
         instance._cuda_graph_mode = False
         instance._wave_enabled = os.environ.get("HELIX_WAVE_TILES", "0") == "1"
@@ -1367,6 +1449,27 @@ def set_cuda_graph_mode(model: nn.Module, enabled: bool) -> int:
     for module in model.modules():
         if isinstance(module, HelixLinear):
             module.set_cuda_graph_mode(enabled)
+            count += 1
+    return count
+
+
+def set_strict_fused(model: nn.Module, enabled: bool) -> int:
+    """Toggle strict fused execution across all HelixLinear modules.
+
+    See HelixLinear.set_strict_fused. Default is off; existing dispatch is
+    unchanged unless this is called with enabled=True.
+
+    Args:
+        model: Model containing HelixLinear modules.
+        enabled: True to forbid any non-fused dispatch, False to restore.
+
+    Returns:
+        Number of HelixLinear modules updated.
+    """
+    count = 0
+    for module in model.modules():
+        if isinstance(module, HelixLinear):
+            module.set_strict_fused(enabled)
             count += 1
     return count
 
